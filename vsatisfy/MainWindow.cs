@@ -129,57 +129,14 @@ public unsafe class MainWindow : Window, IDisposable
     {
         _rewards.Clear();
 
-        var inst = SatisfactionSupplyManager.Instance();
-        var bonusOverrideRow = inst->BonusGuaranteeRowId != 0xFF ? inst->BonusGuaranteeRowId : Calculations.CalculateBonusGuarantee();
-        var bonusOverride = bonusOverrideRow >= 0 ? Service.LuminaRow<SatisfactionBonusGuarantee>((uint)bonusOverrideRow) : null;
-        var supplySheet = Service.LuminaSheetSubrow<SatisfactionSupply>()!;
         foreach (var npc in _npcs)
         {
-            var sheetIndex = (byte)(npc.Index + 1);
-            npc.Rank = inst->SatisfactionRanks[npc.Index];
-            npc.SatisfactionCur = inst->Satisfaction[npc.Index];
-            npc.SatisfactionMax = Service.LuminaRow<SatisfactionNpc>(sheetIndex)!.Value.SatisfactionNpcParams[npc.Rank].SatisfactionRequired;
-            npc.UsedDeliveries = inst->UsedAllowances[npc.Index];
-            npc.Requests = npc.Rank > 0 ? Calculations.CalculateRequestedItems(npc.SupplyIndex, inst->SupplySeed) : [];
-            Array.Fill(npc.IsBonusOverride, false);
-            if (npc.Rank == 5 && bonusOverride != null)
-            {
-                npc.IsBonusOverride[0] = bonusOverride.Value.BonusDoH.Contains(sheetIndex);
-                npc.IsBonusOverride[1] = bonusOverride.Value.BonusDoL.Contains(sheetIndex);
-                npc.IsBonusOverride[2] = bonusOverride.Value.BonusFisher.Contains(sheetIndex);
-            }
-            var supplyRows = supplySheet.GetRow(npc.SupplyIndex);
             for (int i = 0; i < npc.Requests.Length; ++i)
             {
-                npc.EffectiveRequests[i] = npc.Requests[i];
-                var supply = supplyRows[(int)npc.Requests[i]];
-                if (npc.IsBonusOverride[i] && !supply.IsBonus)
-                {
-                    for (ushort j = 0; j < supplyRows.Count; ++j)
-                    {
-                        var supplyOverride = supplyRows[j];
-                        if (supplyOverride.Slot == supply.Slot && supplyOverride.IsBonus)
-                        {
-                            supply = supplyOverride;
-                            npc.EffectiveRequests[i] = j;
-                            break;
-                        }
-                    }
-                }
-                npc.IsBonusEffective[i] = npc.IsBonusOverride[i] || supply.IsBonus;
-                npc.Rewards[i] = supply.Reward.RowId;
-                npc.TurnInItems[i] = supply.Item.RowId;
-
                 var reward = Service.LuminaRow<SatisfactionSupplyReward>(npc.Rewards[i])!.Value;
                 AddPotentialReward(reward.SatisfactionSupplyRewardData[0].RewardCurrency, reward.SatisfactionSupplyRewardData[0].QuantityHigh * reward.BonusMultiplier / 100, npc.MaxDeliveries - npc.UsedDeliveries);
                 AddPotentialReward(reward.SatisfactionSupplyRewardData[1].RewardCurrency, reward.SatisfactionSupplyRewardData[1].QuantityHigh * reward.BonusMultiplier / 100, npc.MaxDeliveries - npc.UsedDeliveries); // todo: don't add at low level?..
             }
-
-            if (npc.GatherData == null || npc.GatherData.GatherItemId != npc.TurnInItems[1])
-                npc.GatherData = new(npc.TurnInItems[1]);
-
-            if (npc.FishData == null || npc.FishData.FishItemId != npc.TurnInItems[2])
-                npc.FishData = new(npc.TurnInItems[2]);
 
             if (npc.AchievementMax == 0 && npc.AchievementId != 0 && Plugin.Config.AutoFetchAchievements)
                 _achi.Request(npc.AchievementId);
@@ -190,7 +147,7 @@ public unsafe class MainWindow : Window, IDisposable
         var rewardSpan = CollectionsMarshal.AsSpan(_rewards);
         if (rewardSpan.Length > 0)
         {
-            var remainingAllowances = inst->GetRemainingAllowances();
+            var remainingAllowances = SatisfactionSupplyManager.Instance()->GetRemainingAllowances();
             int mergeDest = 0;
             rewardSpan[0].Count = Math.Min(rewardSpan[0].Count, remainingAllowances);
             for (int i = 1; i < _rewards.Count; ++i)
@@ -229,14 +186,16 @@ public unsafe class MainWindow : Window, IDisposable
 
         ImGui.TextColored(ImGuiColors.DalamudOrange, "注意：本插件依赖 vnavmesh 寻路、Artisan 制作、Gather n Chill 采集，未安装请先安装。");
 
-        using var table = ImRaii.Table("main_table", 5);
+        var barWidth = ImGui.CalcTextSize("999 / 999 (99.9)").X + ImGui.GetStyle().FramePadding.X * 2;
+
+        using var table = ImRaii.Table($"main_table_{(int)ImGui.GetFontSize()}", 5, ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.Resizable);
         if (!table)
             return;
-        ImGui.TableSetupColumn("NPC", ImGuiTableColumnFlags.WidthFixed, 100);
-        ImGui.TableSetupColumn("奖励加成", ImGuiTableColumnFlags.WidthFixed, 90);
-        ImGui.TableSetupColumn("交付次数", ImGuiTableColumnFlags.WidthFixed, 120);
-        ImGui.TableSetupColumn("成就", ImGuiTableColumnFlags.WidthFixed, 120);
-        ImGui.TableSetupColumn("操作");
+        ImGui.TableSetupColumn("NPC");
+        ImGui.TableSetupColumn("奖励加成");
+        ImGui.TableSetupColumn("交付次数", ImGuiTableColumnFlags.WidthFixed, Math.Max(barWidth, ImGui.CalcTextSize("交付次数").X));
+        ImGui.TableSetupColumn("成就（周）", ImGuiTableColumnFlags.WidthFixed, Math.Max(barWidth, ImGui.CalcTextSize("成就（周）").X));
+        ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthStretch);
         ImGui.TableHeadersRow();
         foreach (var npc in _npcs)
         {
@@ -258,12 +217,12 @@ public unsafe class MainWindow : Window, IDisposable
             }
 
             ImGui.TableNextColumn();
-            ImGui.ProgressBar((float)npc.UsedDeliveries / npc.MaxDeliveries, new(120, 0), $"{npc.UsedDeliveries} / {npc.MaxDeliveries}");
+            ImGui.ProgressBar((float)npc.UsedDeliveries / npc.MaxDeliveries, new(ImGui.GetContentRegionAvail().X, 0), $"{npc.UsedDeliveries} / {npc.MaxDeliveries}");
 
             ImGui.TableNextColumn();
             if (npc.AchievementMax > 0)
-                ImGui.ProgressBar((float)npc.AchievementCur / npc.AchievementMax, new(120, 0), $"{npc.AchievementCur} / {npc.AchievementMax} ({(npc.AchievementMax - npc.AchievementCur) / 6.0:0.0})");
-            else if (npc.AchievementId != 0 && !Plugin.Config.AutoFetchAchievements && ImGui.Button("获取...", new(120, 0)))
+                ImGui.ProgressBar((float)npc.AchievementCur / npc.AchievementMax, new(ImGui.GetContentRegionAvail().X, 0), $"{npc.AchievementCur} / {npc.AchievementMax} ({(npc.AchievementMax - npc.AchievementCur) / 6.0:0.0})");
+            else if (npc.AchievementId != 0 && !Plugin.Config.AutoFetchAchievements && ImGui.Button("获取...", new(ImGui.GetContentRegionAvail().X, 0)))
                 _achi.Request(npc.AchievementId);
 
             ImGui.TableNextColumn();
@@ -273,13 +232,13 @@ public unsafe class MainWindow : Window, IDisposable
 
     private void DrawCurrenciesTable()
     {
-        using var table = ImRaii.Table("currencies_table", 4);
+        using var table = ImRaii.Table("currencies_table", 4, ImGuiTableFlags.SizingFixedFit);
         if (!table)
             return;
-        ImGui.TableSetupColumn("货币", ImGuiTableColumnFlags.WidthFixed, 180);
-        ImGui.TableSetupColumn("当前", ImGuiTableColumnFlags.WidthFixed, 80);
-        ImGui.TableSetupColumn("最大收益", ImGuiTableColumnFlags.WidthFixed, 80);
-        ImGui.TableSetupColumn("溢出", ImGuiTableColumnFlags.WidthFixed, 80);
+        ImGui.TableSetupColumn("货币");
+        ImGui.TableSetupColumn("当前");
+        ImGui.TableSetupColumn("最大收益");
+        ImGui.TableSetupColumn("溢出");
         ImGui.TableHeadersRow();
         var cm = CurrencyManager.Instance();
         foreach (var reward in _rewards)
